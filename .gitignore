@@ -1,0 +1,17 @@
+# Gradle / Android Studio
+.gradle/
+.kotlin/
+build/
+app/build/
+captures/
+local.properties
+*.iml
+.idea/
+
+# 本地产物
+*.apk
+*.aab
+*.keystore
+*.jks
+*.bak
+.npm-cache/

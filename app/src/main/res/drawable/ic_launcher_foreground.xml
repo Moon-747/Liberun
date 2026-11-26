@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 跑道（stadium）：两条直道 + 两个半圆，留在自适应图标安全区内 -->
+    <path
+        android:pathData="M40,36 h28 a18,18 0 0 1 0,36 h-28 a18,18 0 0 1 0,-36 z"
+        android:strokeColor="#2F5BD8"
+        android:strokeWidth="6"
+        android:strokeLineJoin="round"
+        android:fillColor="#00000000" />
+
+    <!-- 前进方向箭头 -->
+    <path
+        android:pathData="M45,51 h10 v-5 l10,8 l-10,8 v-5 h-10 z"
+        android:fillColor="#6B4EE6" />
+
+    <!-- 当前位置点 -->
+    <path
+        android:pathData="M29,54 m-4,0 a4,4 0 1,0 8,0 a4,4 0 1,0 -8,0"
+        android:fillColor="#2F5BD8" />
+</vector>
