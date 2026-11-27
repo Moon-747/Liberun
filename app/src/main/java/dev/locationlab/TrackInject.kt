@@ -1,4 +1,4 @@
-﻿package dev.locationlab
+package dev.locationlab
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -44,6 +44,7 @@ internal object TrackInjectState {
     @Volatile var speedKmh = 0.0
     @Volatile var paceSecondsPerKm = 0.0
     @Volatile var elapsedSeconds = 0.0
+    @Volatile var tickCount = 0
     @Volatile var trackPoints: List<Point> = emptyList()
     /** "track" 跑圈 / "pin" 定点 */
     @Volatile var mode: String = "track"
@@ -86,6 +87,12 @@ internal class TrackInjectService : Service() {
     private var phaseC = 0.0
     private var phaseD = 0.0
     private var phaseE = 0.0
+    // 真人生成器状态：横向偏移用带惯性的随机游走，配速用惯性随机游走 + 偶发降速
+    private var lateralOffset = 0.0
+    private var lateralVel = 0.0
+    private var speedFactor = 1.0
+    private var slowUntil = 0.0
+    private var nextSlowAt = 45.0
 
     override fun onCreate() {
         super.onCreate()
@@ -137,6 +144,8 @@ internal class TrackInjectService : Service() {
             }
             ACTION_START -> {
                 startForegroundInternal()
+                val hasPayload = intent.hasExtra(EXTRA_LATS_STR) || intent.hasExtra(EXTRA_LATS) ||
+                    intent.hasExtra(EXTRA_PIN_LAT)
                 // 两条入口都要兼容：界面传 DoubleArray，adb 传逗号分隔字符串
                 val latsText = intent.getStringExtra(EXTRA_LATS_STR)
                     ?: intent.getDoubleArrayExtra(EXTRA_LATS)?.joinToString(",")
@@ -149,29 +158,40 @@ internal class TrackInjectService : Service() {
                     lastTrackLons = lonsText
                     lastSpeed = intent.getDoubleExtra(EXTRA_SPEED, lastSpeed)
                     lastClockwise = intent.getBooleanExtra(EXTRA_CLOCKWISE, lastClockwise)
-                    saveConfig(latsText, lonsText, lastSpeed, lastClockwise)
+                if (intent.hasExtra(EXTRA_PIN_LAT)) {
+                    prefs.edit()
+                        .putFloat("pinLat", intent.getDoubleExtra(EXTRA_PIN_LAT, 0.0).toFloat())
+                        .putFloat("pinLon", intent.getDoubleExtra(EXTRA_PIN_LON, 0.0).toFloat())
+                        .putFloat("distance", 0f)
+                        .putBoolean("running", true)
+                        .apply()
                 }
-                begin(intent)
+                    saveConfig(latsText, lonsText, lastSpeed, lastClockwise)
+                    prefs.edit().putFloat("distance", 0f).apply()
+                }
+                begin(intent, resume = !hasPayload)
             }
             null -> {
                 // 被系统杀掉后 START_STICKY 重新拉起：按上次的轨迹自动续跑
                 if (prefs.getBoolean("running", false)) {
                     startForegroundInternal()
                     Log.i(TAG, "restart after system kill, resuming saved track")
-                    begin(null)
+                    begin(null, resume = true)
                 }
             }
         }
         return START_STICKY
     }
 
-    private fun begin(intent: Intent?) {
+    private fun begin(intent: Intent?, resume: Boolean = false) {
         job?.cancel()
         val lats = parseArray(lastTrackLats) ?: intent?.getDoubleArrayExtra(EXTRA_LATS)
         val lons = parseArray(lastTrackLons) ?: intent?.getDoubleArrayExtra(EXTRA_LONGS)
         // 定点模式：不跑圈，只把设备钉在一个坐标上
-        val pinLat = intent?.getDoubleExtra(EXTRA_PIN_LAT, Double.NaN) ?: Double.NaN
-        val pinLon = intent?.getDoubleExtra(EXTRA_PIN_LON, Double.NaN) ?: Double.NaN
+        val pinLat = intent?.getDoubleExtra(EXTRA_PIN_LAT, Double.NaN)
+            ?: prefs.getFloat("pinLat", Float.NaN).toDouble()
+        val pinLon = intent?.getDoubleExtra(EXTRA_PIN_LON, Double.NaN)
+            ?: prefs.getFloat("pinLon", Float.NaN).toDouble()
         val pin = if (!pinLat.isNaN() && !pinLon.isNaN()) Point(pinLat, pinLon) else null
         val pinMode = pin != null
         val points = if (pinMode) {
@@ -239,7 +259,7 @@ internal class TrackInjectService : Service() {
         phaseD = Random.nextDouble(0.0, TWO_PI)
         phaseE = Random.nextDouble(0.0, TWO_PI)
 
-        distanceMeters = 0.0
+        distanceMeters = if (resume) prefs.getFloat("distance", 0f).toDouble() else 0.0
         hasLast = false
         bearingDeg = 0f
         lastTickNanos = 0L
@@ -270,10 +290,15 @@ internal class TrackInjectService : Service() {
                 val dt = rawDt.coerceAtMost(2.0)
                 if (rawDt > 3.0) stalledFrames++
 
-                // 配速：两个不同周期的正弦叠加，像真实跑者的节奏起伏
-                val pace = baseSpeedMps * (1.0 +
-                    0.055 * sin(elapsedSeconds / 14.0 + phaseA) +
-                    0.020 * sin(elapsedSeconds / 3.7 + phaseB))
+                // 配速：带惯性的随机游走（真人不会按正弦跑），偶发 6-12 秒的降速（系鞋带/躲人）
+                speedFactor += ((1.0 - speedFactor) * 0.5 + (Random.nextDouble() - 0.5) * 0.30) * dt
+                speedFactor = speedFactor.coerceIn(0.82, 1.18)
+                if (elapsedSeconds >= nextSlowAt) {
+                    slowUntil = elapsedSeconds + 6.0 + Random.nextDouble() * 6.0
+                    nextSlowAt = elapsedSeconds + 60.0 + Random.nextDouble() * 90.0
+                }
+                val slowFactor = if (elapsedSeconds < slowUntil) 0.76 else 1.0
+                val pace = baseSpeedMps * speedFactor * slowFactor
                 if (TrackInjectState.pinPoint == null) {
                     distanceMeters += pace.coerceAtLeast(0.4) * dt
                 }
@@ -310,20 +335,26 @@ internal class TrackInjectService : Service() {
                     val nx = -ty / tlen
                     val ny = tx / tlen
 
-                    // 横向偏移 = 逐圈漂移 + 短周期小抖。
-                    // 漂移周期取圈长的非整数倍（1.37 / 0.61 圈），每圈同里程处位置都不同，圈与圈不重合；
-                    // 幅度合计 ≤1.5 m，仍在跑道宽度量级内。
-                    val lapLength = currentTrack.lapMeters.coerceAtLeast(1.0)
-                    val perLapDrift =
-                        0.75 * sin(TWO_PI * distanceMeters / (lapLength * 1.37) + phaseD) +
-                        0.30 * sin(TWO_PI * distanceMeters / (lapLength * 0.61) + phaseE)
-                    val shortWobble = 0.22 * sin(distanceMeters / 9.7 + phaseA) +
-                        0.10 * sin(distanceMeters / 2.9 + phaseC) +
-                        0.05 * sin(distanceMeters / 1.1 + phaseB)
-                    val lateral = perLapDrift + shortWobble
+                    // 横向偏移：带惯性的随机游走（Ornstein-Uhlenbeck）。
+                    // 真人会在跑道里缓慢换道、偶尔压到内侧，不会一直踩着同一条线；
+                    // 这里用速度+加速度的随机过程生成，幅度限制在 ±3 m（约 2 条道）。
+                    val noiseA = Random.nextDouble() * 2.0 - 1.0
+                    lateralVel += (-lateralOffset * OU_PULL + noiseA * OU_ACCEL) * dt
+                    lateralVel = lateralVel.coerceIn(-1.0, 1.0)
+                    lateralOffset = (lateralOffset + lateralVel * dt).coerceIn(-3.2, 3.2)
 
-                    val east = bx + nx * lateral
-                    val north = by + ny * lateral
+                    // 弯道切内：用前后切向的叉积判断转弯方向，转弯时压内侧约 0.4 m
+                    val cross = tx * (ax - bx) - ty * (ay - by)
+                    val turnBias = (cross / (tlen * tlen)).coerceIn(-1.0, 1.0) * 0.40
+
+                    val lateral = (lateralOffset + turnBias).coerceIn(-3.4, 3.4)
+
+                    // GPS 抖动：真实定位的横向白噪声，让线条毛糙
+                    val jitterEast = (Random.nextDouble() + Random.nextDouble() + Random.nextDouble() - 1.5) * JITTER_SIGMA
+                    val jitterNorth = (Random.nextDouble() + Random.nextDouble() + Random.nextDouble() - 1.5) * JITTER_SIGMA
+
+                    val east = bx + nx * lateral + jitterEast
+                    val north = by + ny * lateral + jitterNorth
                     latitude = latRef + north / METERS_PER_DEG
                     longitude = lonRef + east / (METERS_PER_DEG * cosLat)
 
@@ -372,6 +403,13 @@ internal class TrackInjectService : Service() {
                     formatPace(TrackInjectState.paceSecondsPerKm), latitude, longitude, bearingDeg,
                 )
                 notifyProgress()
+                if (TrackInjectState.tickCount++ % 20 == 0 && TrackInjectState.pinPoint == null) {
+                    Log.i(TAG, String.format(Locale.ROOT,
+                        "human s=%.0f lateral=%.2fm vel=%.2f speedFactor=%.3f pace=%s pos=%.6f,%.6f",
+                        distanceMeters, lateralOffset, lateralVel, speedFactor,
+                        formatPace(TrackInjectState.paceSecondsPerKm), latitude, longitude))
+                    prefs.edit().putFloat("distance", distanceMeters.toFloat()).apply()
+                }
               } catch (error: RuntimeException) {
                 // 单帧异常不能让注入循环整个挂掉
                 TrackInjectState.status = "单帧异常：" + (error.message ?: error.javaClass.simpleName)
@@ -507,8 +545,9 @@ internal class TrackInjectService : Service() {
             NOTIFY_ID,
             builder
                 .setContentTitle(String.format(Locale.ROOT, "%.0f 米 · %d 圈", TrackInjectState.meters, TrackInjectState.laps))
-                .setContentText(String.format(Locale.ROOT, "配速 %s · 停顿 %d 次",
-                    formatPace(TrackInjectState.paceSecondsPerKm), stalledFrames))
+                .setContentText(String.format(Locale.ROOT, "配速 %s · %.6f,%.6f",
+                    formatPace(TrackInjectState.paceSecondsPerKm),
+                    TrackInjectState.latitude, TrackInjectState.longitude))
                 .setSmallIcon(android.R.drawable.ic_menu_mylocation)
                 .setOngoing(true)
                 .build(),
@@ -530,6 +569,9 @@ internal class TrackInjectService : Service() {
         private const val TICK_MS = 500L
         private const val METERS_PER_DEG = 111_194.9
         private const val TWO_PI = Math.PI * 2
+        private const val OU_PULL = 0.32       // 向中心回归强度（小=漂得更远）
+        private const val OU_ACCEL = 1.35      // 横向随机加速度
+        private const val JITTER_SIGMA = 0.45  // GPS 横向抖动（米）
         private val PROVIDERS = listOf("gps", "network", "fused")
 
         const val ACTION_START = "dev.locationlab.INJECT_START"

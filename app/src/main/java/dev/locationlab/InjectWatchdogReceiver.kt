@@ -21,7 +21,12 @@ class InjectWatchdogReceiver : BroadcastReceiver() {
             Log.i(TAG, "watchdog: 未处于注入状态，停止看门")
             return
         }
-        Log.i(TAG, "watchdog: 检查注入服务")
+        if (TrackInjectState.running) {
+            Log.i(TAG, "watchdog: 服务仍在运行，跳过重启")
+            schedule(context, true)
+            return
+        }
+        Log.i(TAG, "watchdog: 服务不在，按上次进度拉起")
         val service = Intent(context, TrackInjectService::class.java)
             .setAction(TrackInjectService.ACTION_START)
         try {
