@@ -9,14 +9,17 @@ import androidx.compose.material3.MaterialTheme
 /** 唯一的入口：计圈（轨迹注入）。 */
 class MainActivity : ComponentActivity() {
 
+    private var openPinOnLaunch = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        // adb 驱动：--ez run true --es latsStr ... --ez stop true
+        // adb 驱动：--ez run true --es latsStr ... / --ed pinLat .. --ed pinLon .. / --ez stop true
+        openPinOnLaunch = intent?.getBooleanExtra("pin", false) ?: false
         handleInjectIntent(intent)
         setContent {
             MaterialTheme {
-                TrackInjectScreen(openMap = false, onClose = null)
+                TrackInjectScreen(openMap = false, openPin = openPinOnLaunch, onClose = null)
             }
         }
     }
@@ -33,6 +36,14 @@ class MainActivity : ComponentActivity() {
             TrackInjectService.stop(this)
             return
         }
+        val pinLat = intent.getStringExtra("pinLatStr")?.toDoubleOrNull()
+            ?: if (intent.hasExtra("pinLat")) intent.getDoubleExtra("pinLat", Double.NaN) else null
+        val pinLon = intent.getStringExtra("pinLonStr")?.toDoubleOrNull()
+            ?: if (intent.hasExtra("pinLon")) intent.getDoubleExtra("pinLon", Double.NaN) else null
+        if (pinLat != null && pinLon != null && !pinLat.isNaN() && !pinLon.isNaN()) {
+            TrackInjectService.startPin(applicationContext, Point(pinLat, pinLon))
+            return
+        }
         val lats = intent.getStringExtra("latsStr")?.split(',')?.mapNotNull { it.trim().toDoubleOrNull() }
         val lons = intent.getStringExtra("lonsStr")?.split(',')?.mapNotNull { it.trim().toDoubleOrNull() }
         if (intent.getBooleanExtra("run", false) && lats != null && lons != null &&
@@ -47,3 +58,5 @@ class MainActivity : ComponentActivity() {
         }
     }
 }
+
+

@@ -9,6 +9,23 @@ from two curve centres.
 
 > 仅用于自有设备的定位能力测试。注入期间本机所有 App 读到的定位都会改变，停止后自动清理测试源。
 
+## 文档
+
+| 文档 | 给谁看 |
+|---|---|
+| [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) | 用户：安装、首次配置、跑圈/定点用法、参数校准、FAQ、高德 Key 申请 |
+| [`docs/AGENT_RUNBOOK.md`](docs/AGENT_RUNBOOK.md) | 自动化 agent：带预期输出的安装/配置/验证步骤与 6 个验收门（G1–G6） |
+| [`AGENTS.md`](AGENTS.md) | agent 入口：项目事实与 adb 控制方式 |
+
+## 系统要求
+
+```
+Android 8.0+ (API 26) · arm64-v8a / armeabi-v7a · 非纯血鸿蒙(NEXT)
+```
+
+高德 Android Key 绑定「包名 + 签名 SHA-1」，**每个开发者必须自己申请**（见 USER_GUIDE §8）；
+不申请也能测注入，地图可退化为 OpenStreetMap 底图。
+
 ## 功能
 
 - **弯心拟合**：点两个弯道圆心 → 生成两直道 + 两弯道的闭环；单圈长度、半径、直道、弯道形状都可覆盖

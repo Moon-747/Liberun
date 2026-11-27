@@ -1,4 +1,4 @@
-﻿package dev.locationlab
+package dev.locationlab
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -36,6 +36,8 @@ internal fun RunScreen(track: List<Point>, onStop: () -> Unit) {
     var elapsed by remember { mutableStateOf(TrackInjectState.elapsedSeconds) }
     var live by remember { mutableStateOf<Point?>(null) }
     var bearing by remember { mutableStateOf(0f) }
+    val trail = remember { mutableStateListOf<Point>() }
+    var lastMeters by remember { mutableStateOf(0.0) }
 
     LaunchedEffect(Unit) {
         while (true) {
@@ -44,6 +46,29 @@ internal fun RunScreen(track: List<Point>, onStop: () -> Unit) {
             bearing = TrackInjectState.bearing
             live = if (TrackInjectState.latitude == 0.0 && TrackInjectState.longitude == 0.0) null
             else Point(TrackInjectState.latitude, TrackInjectState.longitude)
+            // 采样实际走过的点，形成一条逐渐生长的轨迹。
+            // 相邻两点距离超过 30 m 视为"跳变"（服务重启 / 位置被别的会话改写），
+            // 这时直接断开重画，避免地图上出现一条横穿操场的直线。
+            // 里程回退说明注入被重启过（distance 归零），轨迹也要重来
+            if (meters + 5.0 < lastMeters) {
+                trail.clear()
+            }
+            lastMeters = meters
+            live?.let { point ->
+                val last = trail.lastOrNull()
+                val step = last?.let { CampusRunDistance(it, point) } ?: 0.0
+                when {
+                    last == null -> trail.add(point)
+                    step >= 30.0 -> {
+                        trail.clear()
+                        trail.add(point)
+                    }
+                    step >= 1.0 -> {
+                        trail.add(point)
+                        if (trail.size > 600) trail.removeAt(0)
+                    }
+                }
+            }
             delay(500)
         }
     }
@@ -85,7 +110,8 @@ internal fun RunScreen(track: List<Point>, onStop: () -> Unit) {
                                 )
                             },
                             update = { panel ->
-                                panel.drawTrack(track)
+                                panel.drawTrack(track, trailMode = true)
+                                panel.drawTrail(trail.toList())
                                 panel.drawLive(live, bearing)
                             },
                             onRelease = AmapPanel::release,
@@ -168,9 +194,20 @@ private fun StatCell(value: String, label: String, modifier: Modifier) {
     }
 }
 
+/** 两个坐标的球面距离（米），用于抽稀轨迹点。 */
+private fun CampusRunDistance(a: Point, b: Point): Double {
+    val dLat = Math.toRadians(b.latitude - a.latitude)
+    val dLon = Math.toRadians((b.longitude - a.longitude + 540) % 360 - 180)
+    val h = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+        Math.cos(Math.toRadians(a.latitude)) * Math.cos(Math.toRadians(b.latitude)) *
+        Math.sin(dLon / 2) * Math.sin(dLon / 2)
+    return 2 * 6_371_008.8 * Math.asin(Math.sqrt(h.coerceIn(0.0, 1.0)))
+}
+
 private fun formatDuration(seconds: Double): String {
     val total = seconds.toLong().coerceAtLeast(0)
     return "%02d:%02d:%02d".format(total / 3600, (total % 3600) / 60, total % 60)
 }
+
 
 

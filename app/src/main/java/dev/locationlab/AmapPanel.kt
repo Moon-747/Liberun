@@ -33,6 +33,7 @@ internal class AmapPanel(
 ) : FrameLayout(context), DefaultLifecycleObserver {
     private var mapView: TextureMapView? = null
     private var line: Polyline? = null
+    private var trail: Polyline? = null
     private var marker: Marker? = null
     private var replayMarker: Marker? = null
     private var systemMarker: Marker? = null
@@ -100,7 +101,8 @@ internal class AmapPanel(
         }
     }
 
-    fun drawTrack(points: List<Point>) {
+    /** 计划轨迹：trailMode = true 时画得更淡一些，给实际轨迹让位。 */
+    fun drawTrack(points: List<Point>, trailMode: Boolean = false) {
         if (points == pointsToDraw) return
         val convert = toMap ?: return
         val map = mapView?.map ?: return
@@ -109,7 +111,11 @@ internal class AmapPanel(
             line?.remove()
             line = null
             if (linePoints.size >= 2) {
-                line = map.addPolyline(PolylineOptions().addAll(linePoints).width(12f).color(0xff245ac8.toInt()))
+                line = map.addPolyline(
+                    PolylineOptions().addAll(linePoints)
+                        .width(if (trailMode) 8f else 12f)
+                        .color(if (trailMode) 0x55245ac8 else 0xff245ac8.toInt()),
+                )
             }
             if (!replayMode) {
                 val last = points.lastOrNull()?.let(convert)
@@ -123,6 +129,26 @@ internal class AmapPanel(
             pointsToDraw = points.toList()
         } catch (error: RuntimeException) {
             Log.w("LocationLabMap", "Could not render campus track", error)
+        }
+    }
+
+    /** 实际走过的轨迹：越跑越长的一条线。 */
+    fun drawTrail(points: List<Point>) {
+        val convert = toMap ?: return
+        val map = mapView?.map ?: return
+        if (points.size < 2) return
+        try {
+            val linePoints = points.map(convert)
+            val active = trail
+            if (active == null) {
+                trail = map.addPolyline(
+                    PolylineOptions().addAll(linePoints).width(14f).color(0xff1a73e8.toInt()).zIndex(2f),
+                )
+            } else {
+                active.points = linePoints
+            }
+        } catch (error: RuntimeException) {
+            Log.w("LocationLabMap", "Could not render trail", error)
         }
     }
 
@@ -240,4 +266,5 @@ internal class AmapPanel(
         removeAllViews()
     }
 }
+
 

@@ -45,6 +45,9 @@ internal object TrackInjectState {
     @Volatile var paceSecondsPerKm = 0.0
     @Volatile var elapsedSeconds = 0.0
     @Volatile var trackPoints: List<Point> = emptyList()
+    /** "track" 跑圈 / "pin" 定点 */
+    @Volatile var mode: String = "track"
+    @Volatile var pinPoint: Point? = null
     @Volatile var lapMeters = 400.0
 }
 
@@ -81,6 +84,8 @@ internal class TrackInjectService : Service() {
     private var phaseA = 0.0
     private var phaseB = 0.0
     private var phaseC = 0.0
+    private var phaseD = 0.0
+    private var phaseE = 0.0
 
     override fun onCreate() {
         super.onCreate()
@@ -164,20 +169,34 @@ internal class TrackInjectService : Service() {
         job?.cancel()
         val lats = parseArray(lastTrackLats) ?: intent?.getDoubleArrayExtra(EXTRA_LATS)
         val lons = parseArray(lastTrackLons) ?: intent?.getDoubleArrayExtra(EXTRA_LONGS)
-        if (lats == null || lons == null || lats.size != lons.size || lats.size < 3) {
-            TrackInjectState.status = "跑道点不足，请重新在地图上生成"
-            TrackInjectState.running = false
-            return
+        // 定点模式：不跑圈，只把设备钉在一个坐标上
+        val pinLat = intent?.getDoubleExtra(EXTRA_PIN_LAT, Double.NaN) ?: Double.NaN
+        val pinLon = intent?.getDoubleExtra(EXTRA_PIN_LON, Double.NaN) ?: Double.NaN
+        val pin = if (!pinLat.isNaN() && !pinLon.isNaN()) Point(pinLat, pinLon) else null
+        val pinMode = pin != null
+        val points = if (pinMode) {
+            listOf(pin!!)
+        } else {
+            if (lats == null || lons == null || lats.size != lons.size || lats.size < 3) {
+                TrackInjectState.status = "跑道点不足，请重新在地图上生成"
+                TrackInjectState.running = false
+                return
+            }
+            lats.indices.map { Point(lats[it], lons[it]) }
         }
-        val points = lats.indices.map { Point(lats[it], lons[it]) }
-        val track = try {
-            CampusTrack(points)
-        } catch (error: IllegalArgumentException) {
-            TrackInjectState.status = "跑道无效：${error.message}"
-            TrackInjectState.running = false
-            Log.w(TAG, "invalid track", error)
-            return
+        val track = if (pinMode) {
+            null
+        } else {
+            try {
+                CampusTrack(points)
+            } catch (error: IllegalArgumentException) {
+                TrackInjectState.status = "跑道无效：${error.message}"
+                TrackInjectState.running = false
+                Log.w(TAG, "invalid track", error)
+                return
+            }
         }
+
         val speedKmh = (intent?.getDoubleExtra(EXTRA_SPEED, lastSpeed) ?: lastSpeed).coerceIn(1.0, 40.0)
         val clockwise = intent?.getBooleanExtra(EXTRA_CLOCKWISE, lastClockwise) ?: lastClockwise
         baseSpeedMps = speedKmh / 3.6
@@ -217,6 +236,8 @@ internal class TrackInjectService : Service() {
         phaseA = Random.nextDouble(0.0, TWO_PI)
         phaseB = Random.nextDouble(0.0, TWO_PI)
         phaseC = Random.nextDouble(0.0, TWO_PI)
+        phaseD = Random.nextDouble(0.0, TWO_PI)
+        phaseE = Random.nextDouble(0.0, TWO_PI)
 
         distanceMeters = 0.0
         hasLast = false
@@ -228,13 +249,15 @@ internal class TrackInjectService : Service() {
         InjectWatchdogReceiver.schedule(this, true)
 
         TrackInjectState.trackPoints = points
-        TrackInjectState.lapMeters = track.lapMeters
+        TrackInjectState.pinPoint = pin
+        TrackInjectState.mode = if (pin != null) "pin" else "track"
+        TrackInjectState.lapMeters = track?.lapMeters ?: 0.0
         TrackInjectState.meters = 0.0
         TrackInjectState.laps = 0
         TrackInjectState.speedKmh = speedKmh
         TrackInjectState.running = true
         TrackInjectState.status = report.toString().trim()
-        Log.i(TAG, "start ${report.toString().trim()} lap=${track.lapMeters}")
+        Log.i(TAG, "start ${report.toString().trim()} lap=${track?.lapMeters ?: -1.0} pin=${pin != null}")
 
         job = scope.launch {
             while (isActive) {
@@ -251,57 +274,81 @@ internal class TrackInjectService : Service() {
                 val pace = baseSpeedMps * (1.0 +
                     0.055 * sin(elapsedSeconds / 14.0 + phaseA) +
                     0.020 * sin(elapsedSeconds / 3.7 + phaseB))
-                distanceMeters += pace.coerceAtLeast(0.4) * dt
-
-                val base = track.pointAt(distanceMeters, clockwise)
-                val ahead = track.pointAt(distanceMeters + 2.0, clockwise)
-                // 闭环取点：起跑头 2 米要绕到圈尾，否则 pointAt 会收到负里程
-                val behindDistance =
-                    if (distanceMeters >= 2.0) distanceMeters - 2.0 else distanceMeters - 2.0 + track.lapMeters
-                val behind = track.pointAt(behindDistance, clockwise)
-
-                // 局部 ENU（米）
-                val bx = (base.longitude - lonRef) * METERS_PER_DEG * cosLat
-                val by = (base.latitude - latRef) * METERS_PER_DEG
-                val ax = (ahead.longitude - lonRef) * METERS_PER_DEG * cosLat
-                val ay = (ahead.latitude - latRef) * METERS_PER_DEG
-                val cx = (behind.longitude - lonRef) * METERS_PER_DEG * cosLat
-                val cy = (behind.latitude - latRef) * METERS_PER_DEG
-
-                val tx = ax - cx
-                val ty = ay - cy
-                val tlen = hypot(tx, ty).coerceAtLeast(1e-6)
-                val nx = -ty / tlen
-                val ny = tx / tlen
-
-                // 横向摆动：长周期走线 + 短周期小抖，幅度控制在 ±0.7 m 内（不越过跑道边线）
-                val lateral = 0.42 * sin(distanceMeters / 9.7 + phaseA) +
-                    0.20 * sin(distanceMeters / 2.9 + phaseC) +
-                    0.08 * sin(distanceMeters / 1.1 + phaseB)
-
-                val east = bx + nx * lateral
-                val north = by + ny * lateral
-                val latitude = latRef + north / METERS_PER_DEG
-                val longitude = lonRef + east / (METERS_PER_DEG * cosLat)
-
-                // bearing 按真实位移方向计算（每移动 ≥0.4 m 更新一次，再做平滑）
-                if (hasLast) {
-                    val dEast = east - lastEast
-                    val dNorth = north - lastNorth
-                    if (hypot(dEast, dNorth) >= 0.4) {
-                        val raw = Math.toDegrees(atan2(dEast, dNorth)).toFloat()
-                        bearingDeg = smoothBearing(bearingDeg, raw)
-                    }
-                } else {
-                    bearingDeg = Math.toDegrees(atan2(tx, ty)).toFloat()
+                if (TrackInjectState.pinPoint == null) {
+                    distanceMeters += pace.coerceAtLeast(0.4) * dt
                 }
-                lastEast = east
-                lastNorth = north
-                hasLast = true
+
+                val currentTrack = track
+                val pin = TrackInjectState.pinPoint
+                val latitude: Double
+                val longitude: Double
+                if (pin != null) {
+                    // 定点模式：坐标不动，bearing 归零
+                    latitude = pin.latitude
+                    longitude = pin.longitude
+                    bearingDeg = 0f
+                    hasLast = false
+                } else if (currentTrack != null) {
+                    val base = currentTrack.pointAt(distanceMeters, clockwise)
+                    val ahead = currentTrack.pointAt(distanceMeters + 2.0, clockwise)
+                    // 闭环取点：起跑头 2 米要绕到圈尾，否则 pointAt 会收到负里程
+                    val behindDistance =
+                        if (distanceMeters >= 2.0) distanceMeters - 2.0 else distanceMeters - 2.0 + currentTrack.lapMeters
+                    val behind = currentTrack.pointAt(behindDistance, clockwise)
+
+                    // 局部 ENU（米）
+                    val bx = (base.longitude - lonRef) * METERS_PER_DEG * cosLat
+                    val by = (base.latitude - latRef) * METERS_PER_DEG
+                    val ax = (ahead.longitude - lonRef) * METERS_PER_DEG * cosLat
+                    val ay = (ahead.latitude - latRef) * METERS_PER_DEG
+                    val cx = (behind.longitude - lonRef) * METERS_PER_DEG * cosLat
+                    val cy = (behind.latitude - latRef) * METERS_PER_DEG
+
+                    val tx = ax - cx
+                    val ty = ay - cy
+                    val tlen = hypot(tx, ty).coerceAtLeast(1e-6)
+                    val nx = -ty / tlen
+                    val ny = tx / tlen
+
+                    // 横向偏移 = 逐圈漂移 + 短周期小抖。
+                    // 漂移周期取圈长的非整数倍（1.37 / 0.61 圈），每圈同里程处位置都不同，圈与圈不重合；
+                    // 幅度合计 ≤1.5 m，仍在跑道宽度量级内。
+                    val lapLength = currentTrack.lapMeters.coerceAtLeast(1.0)
+                    val perLapDrift =
+                        0.75 * sin(TWO_PI * distanceMeters / (lapLength * 1.37) + phaseD) +
+                        0.30 * sin(TWO_PI * distanceMeters / (lapLength * 0.61) + phaseE)
+                    val shortWobble = 0.22 * sin(distanceMeters / 9.7 + phaseA) +
+                        0.10 * sin(distanceMeters / 2.9 + phaseC) +
+                        0.05 * sin(distanceMeters / 1.1 + phaseB)
+                    val lateral = perLapDrift + shortWobble
+
+                    val east = bx + nx * lateral
+                    val north = by + ny * lateral
+                    latitude = latRef + north / METERS_PER_DEG
+                    longitude = lonRef + east / (METERS_PER_DEG * cosLat)
+
+                    // bearing 按真实位移方向计算（每移动 ≥0.4 m 更新一次，再做平滑）
+                    if (hasLast) {
+                        val dEast = east - lastEast
+                        val dNorth = north - lastNorth
+                        if (hypot(dEast, dNorth) >= 0.4) {
+                            val raw = Math.toDegrees(atan2(dEast, dNorth)).toFloat()
+                            bearingDeg = smoothBearing(bearingDeg, raw)
+                        }
+                    } else {
+                        bearingDeg = Math.toDegrees(atan2(tx, ty)).toFloat()
+                    }
+                    lastEast = east
+                    lastNorth = north
+                    hasLast = true
+                } else {
+                    latitude = latRef
+                    longitude = lonRef
+                }
 
                 TrackInjectState.meters = distanceMeters
                 TrackInjectState.elapsedSeconds = elapsedSeconds
-                TrackInjectState.laps = floor(distanceMeters / track.lapMeters).toInt()
+                TrackInjectState.laps = currentTrack?.let { floor(distanceMeters / it.lapMeters).toInt() } ?: 0
                 TrackInjectState.latitude = latitude
                 TrackInjectState.longitude = longitude
                 TrackInjectState.bearing = bearingDeg
@@ -493,6 +540,8 @@ internal class TrackInjectService : Service() {
         const val EXTRA_LONGS_STR = "lonsStr"
         const val EXTRA_SPEED = "speed"
         const val EXTRA_CLOCKWISE = "clockwise"
+        const val EXTRA_PIN_LAT = "pinLat"
+        const val EXTRA_PIN_LON = "pinLon"
 
         fun start(context: Context, points: List<Point>, speedKmh: Double, clockwise: Boolean) {
             val intent = Intent(context, TrackInjectService::class.java).apply {
@@ -506,11 +555,26 @@ internal class TrackInjectService : Service() {
             else context.startService(intent)
         }
 
+        /** 定点模式：把设备定位钉在一个坐标上。 */
+        fun startPin(context: Context, point: Point) {
+            val intent = Intent(context, TrackInjectService::class.java).apply {
+                action = ACTION_START
+                putExtra(EXTRA_PIN_LAT, point.latitude)
+                putExtra(EXTRA_PIN_LON, point.longitude)
+                putExtra(EXTRA_SPEED, 0.0)
+            }
+            if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent)
+            else context.startService(intent)
+        }
+
         fun stop(context: Context) {
             context.startService(Intent(context, TrackInjectService::class.java).apply { action = ACTION_STOP })
         }
     }
 }
+
+
+
 
 
 

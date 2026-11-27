@@ -1,4 +1,4 @@
-﻿package dev.locationlab
+package dev.locationlab
 
 import android.Manifest
 import android.content.pm.PackageManager
@@ -24,10 +24,11 @@ import java.util.Locale
  * 主界面：选弯心 → 调参数 → 开始注入。说明文字都收进 [GuideScreen]。
  */
 @Composable
-internal fun TrackInjectScreen(openMap: Boolean = false, onClose: (() -> Unit)? = null) {
+internal fun TrackInjectScreen(openMap: Boolean = false, openPin: Boolean = false, onClose: (() -> Unit)? = null) {
     val context = LocalContext.current
     var editing by remember { mutableStateOf(openMap) }
     var showGuide by remember { mutableStateOf(false) }
+    var showPin by remember { mutableStateOf(openPin) }
     var showRun by remember { mutableStateOf(TrackInjectState.running) }
     var anchors by remember { mutableStateOf(listOf<Point>()) }
     var nodes by remember { mutableStateOf(listOf<Point>()) }
@@ -103,16 +104,25 @@ internal fun TrackInjectScreen(openMap: Boolean = false, onClose: (() -> Unit)? 
             Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
 
                 ContentCard {
-                    Button(
-                        onClick = { editing = true },
-                        shape = RoundedCornerShape(22.dp),
-                        modifier = Modifier.fillMaxWidth().height(46.dp),
-                    ) {
-                        Text(
-                            if (anchors.isEmpty()) "选择弯心" else "重新选择弯心",
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            onClick = { editing = true },
+                            shape = RoundedCornerShape(22.dp),
+                            modifier = Modifier.weight(1f).height(48.dp),
+                        ) {
+                            Text(
+                                if (anchors.isEmpty()) "选择弯心" else "重选弯心",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                        FilledTonalButton(
+                            onClick = { showPin = true },
+                            shape = RoundedCornerShape(22.dp),
+                            modifier = Modifier.weight(1f).height(48.dp),
+                        ) {
+                            Text("定点", fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                        }
                     }
                     if (track != null) {
                         Text(
@@ -229,6 +239,7 @@ internal fun TrackInjectScreen(openMap: Boolean = false, onClose: (() -> Unit)? 
         }
 
         if (showGuide) GuideScreen { showGuide = false }
+        if (showPin) PointPinScreen { showPin = false }
         val runTrack = if (nodes.size >= 3) nodes else TrackInjectState.trackPoints
         if (showRun && runTrack.size >= 3) {
             RunScreen(track = runTrack) {
@@ -358,6 +369,8 @@ internal fun formatPace(secondsPerKm: Double): String {
     val total = Math.round(secondsPerKm).toInt()
     return "%d'%02d\"".format(total / 60, total % 60)
 }
+
+
 
 
 
