@@ -142,7 +142,7 @@ adb -s "$SERIAL" shell appops get "$APP" android:mock_location   # 期望: allow
 
 ```bash
 adb -s "$SERIAL" shell am start -n "$APP/.MainActivity" \
-  --ez pin true --es pinLatStr 30.324500 --es pinLonStr 120.151000
+  --ez pin true --es pinLatStr 22.540000 --es pinLonStr 114.050000
 sleep 6
 adb -s "$SERIAL" shell dumpsys location | grep -c "provider \[mock\]"     # 期望 3
 ```
@@ -170,8 +170,8 @@ adb -s "$SERIAL" shell cat /sdcard/u.xml | grep -oE '30\.[0-9]+, 120\.[0-9]+' | 
 ### 5.2 跑圈（验证引擎 + 配速 + 朝向）
 
 ```bash
-LATS="30.324000,30.324000,30.324200,30.324500,30.324800,30.325000,30.325000,30.324800,30.324500,30.324200,30.324000"
-LONS="120.150800,120.151400,120.151700,120.151700,120.151700,120.151400,120.150800,120.150500,120.150500,120.150500,120.150800"
+LATS="22.539700,22.539700,22.539900,22.540200,22.540500,22.540700,22.540700,22.540500,22.540200,22.539900,22.539700"
+LONS="114.049700,114.050300,114.050600,114.050600,114.050600,114.050300,114.049700,114.049400,114.049400,114.049400,114.049700"
 adb -s "$SERIAL" shell am start -n "$APP/.MainActivity" \
   --ez run true --es speed 12 --es latsStr "$LATS" --es lonsStr "$LONS"
 sleep 6
@@ -293,7 +293,7 @@ A appops set "$APP" android:mock_location allow
 A settings put secure mock_location 1
 chk G3_appops "A appops get $APP android:mock_location | grep -q allow"
 
-A am start -n "$APP/.MainActivity" --ez pin true --es pinLatStr 30.3245 --es pinLonStr 120.151
+A am start -n "$APP/.MainActivity" --ez pin true --es pinLatStr 22.54 --es pinLonStr 114.05
 sleep 6
 chk G4_pin "test \"\$(A dumpsys location | grep -c 'provider \[mock\]')\" -eq 3"
 
@@ -321,7 +321,7 @@ Chk 'G2_installed' ((A "dumpsys package $APP") -match 'versionName')
 A "appops set $APP android:mock_location allow" | Out-Null
 A 'settings put secure mock_location 1' | Out-Null
 Chk 'G3_appops'    ((A "appops get $APP android:mock_location") -match 'allow')
-A "am start -n $APP/.MainActivity --ez pin true --es pinLatStr 30.3245 --es pinLonStr 120.151" | Out-Null
+A "am start -n $APP/.MainActivity --ez pin true --es pinLatStr 22.54 --es pinLonStr 114.05" | Out-Null
 Start-Sleep 6
 Chk 'G4_pin'       (((A 'dumpsys location') | Select-String 'provider \[mock\]').Count -eq 3)
 A "am start -n $APP/.MainActivity --ez stop true" | Out-Null

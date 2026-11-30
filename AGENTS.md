@@ -32,11 +32,11 @@ PROVIDERS          顶替 gps / network / fused
 
 ```bash
 # 定点（坐标 + 计时）
-adb shell am start -n dev.locationlab/.MainActivity --ez pin true --es pinLatStr 30.3245 --es pinLonStr 120.151
+adb shell am start -n dev.locationlab/.MainActivity --ez pin true --es pinLatStr 22.54 --es pinLonStr 114.05
 
 # 跑圈（speed 单位 km/h，latsStr/lonsStr 为闭合折线）
 adb shell am start -n dev.locationlab/.MainActivity --ez run true --es speed 12 \
-  --es latsStr "30.324,30.324,30.325,30.325,30.324" --es lonsStr "120.1508,120.1517,120.1517,120.1508,120.1508"
+  --es latsStr "22.5397,22.5399,22.5407,22.5405,22.5397" --es lonsStr "114.0497,114.0506,114.0506,114.0494,114.0497"
 
 # 停止并清理
 adb shell am start -n dev.locationlab/.MainActivity --ez stop true
