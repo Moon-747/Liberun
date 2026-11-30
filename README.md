@@ -1,74 +1,163 @@
+<div align="center">
+
 # Liberun
 
-A small Android app that replays a **running-track laps** as the device's location, built on the
-Android test-provider APIs (`gps` / `network` / `fused`), with an AMap picker to fit a real track
-from two curve centres.
+**把你的手机定位，变成一条一直在跑的跑道，或者一个钉死的点。**
 
-一个把「跑圈轨迹」当作本机定位的 Android 小工具：在高德地图上点两个弯道弯心，拟合出约 400 米的
-闭合跑道，然后持续顶替 `gps` / `network` / `fused` 三个定位源，并提供一个计圈运行页。
+一个基于 Android 官方 mock-location（test provider）机制的小工具：在高德地图上点两个弯道弯心，
+自动拟合出约 400 米的闭合跑道，然后持续顶替 `gps` / `network` / `fused`，并配一个计圈页。
 
-> 仅用于自有设备的定位能力测试。注入期间本机所有 App 读到的定位都会改变，停止后自动清理测试源。
+![platform](https://img.shields.io/badge/platform-Android%208.0%2B-3DDC84?logo=android&logoColor=white)
+![ui](https://img.shields.io/badge/UI-Jetpack%20Compose-4285F4?logo=jetpackcompose&logoColor=white)
+![map](https://img.shields.io/badge/map-高德地图%20AMap-1A73E8)
+![glass](https://img.shields.io/badge/material-Liquid%20Glass-8B5CF6)
+![min](https://img.shields.io/badge/minSdk-26-lightgrey)
+![status](https://img.shields.io/badge/state-beta-orange)
 
-## 文档
+</div>
 
-| 文档 | 给谁看 |
-|---|---|
-| [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) | 用户：安装、首次配置、跑圈/定点用法、参数校准、FAQ、高德 Key 申请 |
-| [`docs/AGENT_RUNBOOK.md`](docs/AGENT_RUNBOOK.md) | 自动化 agent：带预期输出的安装/配置/验证步骤与 6 个验收门（G1–G6） |
-| [`AGENTS.md`](AGENTS.md) | agent 入口：项目事实与 adb 控制方式 |
+<div align="center">
+<table>
+<tr>
+<td align="center"><img src="docs/screenshots/home.jpg" width="230"><br><sub><b>主界面</b> · 选弯心 / 定点</sub></td>
+<td align="center"><img src="docs/screenshots/run.jpg" width="230"><br><sub><b>计圈页</b> · 实时轨迹</sub></td>
+<td align="center"><img src="docs/screenshots/pin.jpg" width="230"><br><sub><b>定点页</b> · 坐标 + 计时</sub></td>
+<td align="center"><img src="docs/screenshots/guide.jpg" width="230"><br><sub><b>教学页</b> · 三步上手</sub></td>
+</tr>
+</table>
+</div>
 
-## 系统要求
+---
 
-```
-Android 8.0+ (API 26) · arm64-v8a / armeabi-v7a · 非纯血鸿蒙(NEXT)
-```
+## 这是什么
 
-高德 Android Key 绑定「包名 + 签名 SHA-1」，**每个开发者必须自己申请**（见 USER_GUIDE §8）；
-不申请也能测注入，地图可退化为 OpenStreetMap 底图。
+- 🏟 **跑圈模式**：地图上点两个弯道圆心 → 拟合两直道 + 两弯道的闭环（单圈/半径/直道/弯道形状可校准）→ 持续注入
+- 📍 **定点模式**：把定位钉在一个坐标上，附带计时器
+- 🧭 **像真的**：横向随机游走换道、弯道切内、GPS 抖动、配速随机起伏 + 偶尔降速
+- 🎛 **顶替三源**：`gps` / `network` / `fused` 同时接管，并补 `satellites / maxCn0 / meanCn0 / speed / bearing`
+- 🛡 **后台稳**：前台服务 + 唤醒锁 + 看门狗 + 里程持久化，进程被杀后按上次进度续跑
+- 🧹 **自愈清理**：建源前先清残留，停止时无条件移除三个 provider
 
-## 功能
+> ⚠️ 仅用于**自有设备、自有测试场景**的定位能力测试。注入期间本机所有 App 读到的定位都会改变，停止后立即恢复。
 
-- **弯心拟合**：点两个弯道圆心 → 生成两直道 + 两弯道的闭环；单圈长度、半径、直道、弯道形状都可覆盖
-- **真实感轨迹**：横向摆动（±0.7 m）+ 双频配速波动（±5.5%），箭头朝向按实际位移方向计算
-- **顶替系统定位源**：`gps` / `network` / `fused`，并写入 `satellites` / `maxCn0` / `meanCn0` / `speed` / `bearing`
-- **计圈页**：公里数 / 时长 / 平均配速 + 实时高德地图（轨迹 + 位置箭头）+ 圆形结束键
-- **后台稳定**：前台服务 + 唤醒锁 + 报警看门狗 + `START_STICKY`，进程被杀后按上次跑道自动续跑
-- **自愈清理**：建源前先清理残留测试源，停止时无条件移除三个 provider
-- **液态玻璃 UI**：Compose + Haze 背景模糊，玻璃只用于顶栏，内容层保持不透明卡片
+---
 
-## 构建
+## 🚀 快速开始（3 步）
 
 ```bash
-# JDK 21 + Android SDK 35 + Build Tools 35.0.0
-echo "sdk.dir=/path/to/Android/Sdk" > local.properties
-echo "AMAP_API_KEY=your_amap_key" >> local.properties   # 高德 Key 需绑定本包名与签名 SHA-1
-./gradlew :app:assembleDebug
+# 1) 装 APK（或自己构建，见下文）
+adb install -r -t Liberun-debug.apk
+
+# 2) 授权 + 设为模拟位置应用（一条命令搞定，等价于开发者选项里手动选）
+adb shell pm grant dev.locationlab android.permission.ACCESS_FINE_LOCATION
+adb shell appops set dev.locationlab android:mock_location allow
+adb shell settings put secure mock_location 1
+adb shell cmd deviceidle whitelist +dev.locationlab
+
+# 3) 启动
+adb shell am start -n dev.locationlab/.MainActivity
 ```
 
-`local.properties` 不入库（含 Key）。
+然后在 App 里：**选择弯心** → 地图上点两个弯道圆心 → **开始计圈**。
 
-## 运行前提
+- 鸿蒙 / 华为用户：务必先看 [鸿蒙设置指南](docs/HARMONYOS_SETUP.md)（纯净模式、应用启动管理、任务加锁）
+- 地图要自己申请 Key：[高德 Key 申请](docs/AMAP_KEY.md)（不申请也能测注入，地图可选 OSM）
 
-1. 开发者选项 → 选择模拟位置信息应用 → Liberun
-2. 授予精确位置权限
-3. 建议加入电池优化白名单，并在应用启动管理里设为「手动管理」
+---
 
-## 结构
+## 📚 文档导航
+
+| 文档 | 给谁看 | 内容 |
+|---|---|---|
+| [**用户手册**](docs/USER_GUIDE.md) | 使用者 | 安装、首次配置、跑圈/定点全流程、参数校准、FAQ、清理 |
+| [**鸿蒙设置指南**](docs/HARMONYOS_SETUP.md) | 华为/鸿蒙用户 | HarmonyOS 4.2.0 逐项菜单路径 + adb 等价命令 + 自检脚本 |
+| [**高德 Key 申请**](docs/AMAP_KEY.md) | 首次构建者 | 实名、建 Key、取 SHA-1、鉴权失败对照表 |
+| [**Agent 部署手册**](docs/AGENT_RUNBOOK.md) | 自动化 agent | 前置检查 → 快照 → 安装 → 配置 → 验证（G1–G6）→ 还原，含错误矩阵与一键脚本 |
+| [**长测记录**](docs/LONGTEST.md) | 想了解稳定性的人 | 12 分钟单调性长测 + 崩溃续跑实测数据 |
+| [AGENTS.md](AGENTS.md) | agent 入口 | 项目事实、adb 控制面、禁止事项 |
+
+---
+
+## 📱 兼容性
+
+| 环境 | 支持 | 说明 |
+|---|---|---|
+| Android 8.0–11（API 26–30） | ✅ | 走旧版 `addTestProvider` 重载 |
+| Android 12 / 13 / 14 / 15（API 31–35） | ✅ | 走 `ProviderProperties` 分支 |
+| HarmonyOS 4.x / EMUI（如 Pura 70 Ultra，API 31） | ✅ | 需额外做后台保活，见鸿蒙指南 |
+| HarmonyOS NEXT（纯血鸿蒙 5.x） | ❌ | 无 AOSP 兼容层，装不上 |
+| x86 模拟器 / Intel 设备 | ⚠️ | 高德 3D 地图只有 ARM `.so`，地图页无法加载（注入本身可用） |
+
+```
+minSdkVersion 26 · targetSdkVersion 35 · abiFilters arm64-v8a / armeabi-v7a
+```
+
+---
+
+## 🧩 工作原理
+
+```mermaid
+flowchart LR
+    A["高德地图<br/>点两个弯心"] --> B["standardTrack<br/>拟合闭环"]
+    B --> C["TrackInjectService<br/>500 ms 节拍"]
+    C --> D["addTestProvider<br/>gps / network / fused"]
+    D --> E["系统与所有 App<br/>读到的定位"]
+    C --> F["RunScreen<br/>实时轨迹 + 箭头"]
+    C --> G["通知栏<br/>里程 / 圈数 / 配速"]
+```
+
+- 需要 App 被系统指定为「模拟位置信息应用」（AppOps `android:mock_location`）
+- 位置每 500 ms 发布一次，字段含 `accuracy / speed / bearing / altitude / extras`
+- 停止时 `removeTestProvider` 三个 provider，定位立刻回到真实值
+
+---
+
+## 🗂 目录结构
 
 ```
 app/src/main/java/dev/locationlab/
-  MainActivity.kt            单页入口
-  TrackInjectScreen.kt       主界面：选弯心 / 参数 / 开始计圈
-  RunScreen.kt               计圈页：统计 + 实时地图 + 结束
-  GuideScreen.kt             使用说明
-  StandardTrack.kt           两弯心 → 闭环拟合
-  CampusRun.kt               折线闭环与按弧长取点
-  TrackInject.kt             前台服务：顶替三源、配速波动、自愈清理
-  InjectWatchdogReceiver.kt  看门狗
-  MapPicker.kt / AmapPanel.kt  高德选点与绘制
-  Glass.kt                   液态玻璃组件
+├── MainActivity.kt            单页入口（含 adb 控制面）
+├── TrackInjectScreen.kt       主界面：选弯心 / 参数 / 开始计圈
+├── RunScreen.kt               计圈页：统计 + 实时地图 + 实际轨迹
+├── PointPinScreen.kt          定点页：坐标 + 计时 + 结束
+├── GuideScreen.kt             教学页
+├── StandardTrack.kt           两弯心 → 闭环拟合（单圈/半径/直道/弯道形状）
+├── CampusRun.kt               折线闭环、按弧长取点
+├── TrackInject.kt             前台服务：三源顶替、随机游走轨迹、自愈清理、里程持久化
+├── InjectWatchdogReceiver.kt  看门狗（只在服务不在时才拉起）
+├── MapPicker.kt / AmapPanel.kt  高德选点与绘制
+├── Glass.kt                   液态玻璃组件（Haze 背景模糊）
+└── DeviceLocation.kt / Route.kt / CoordinateInverse.kt  辅助
 ```
 
-## License
+---
 
-Private project, no license granted.
+## 🛠 自己构建
+
+```bash
+# 需要 JDK 17/21 + Android SDK Platform 35 + Build Tools 35.0.0
+echo "sdk.dir=/path/to/Android/Sdk" > local.properties
+echo "AMAP_API_KEY=你的高德Key" >> local.properties    # 可留空，地图降级为 OSM
+
+./gradlew :app:assembleDebug
+# 产物: app/build/outputs/apk/debug/app-debug.apk
+```
+
+首次构建需要联网拉依赖；之后可 `--offline`。
+依赖已在本地缓存时，也可以指定 `GRADLE_USER_HOME` 复用缓存。
+
+---
+
+## ⚠️ 已知限制
+
+- 完美几何与真实运动仍有差距：目前是"随机游走 + 抖动"的近似，不是真人 GPS 原始数据
+- 接收端若自判 mock（例如某些校园跑 App 会显式检查 `isMock()`），需要在接收端侧处理，本项目只保证系统层定位
+- 华为 HMS 自有的定位通道（`com.huawei.lbs` 内部计算）不受 test provider 影响
+- 前台服务在极端内存压力下仍可能被回收，看门狗每 2 分钟兜底一次
+
+---
+
+## 📄 声明
+
+本项目仅供**自有设备的定位能力测试与学习**使用。请遵守所在平台、学校/单位的规定，不要用于任何违规用途。
+使用本工具产生的一切后果由使用者自行承担。

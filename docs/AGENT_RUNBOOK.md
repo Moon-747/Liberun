@@ -1,254 +1,359 @@
-# Liberun — Agent Runbook (install / configure / verify)
+# Liberun — Agent Deployment Runbook
 
-Audience: an autonomous agent (or a human following commands verbatim) that must install Liberun,
-configure mock-location permission, run a deterministic injection test, verify it, and clean up.
+目标读者：**能执行 shell 命令的自动化 agent**（或严格照抄命令的人）。
+读完本文应能在一台陌生手机上完成：环境检查 → 安装 → 授权 → 注入验证 → 还原，并给出机器可读结论。
 
-Everything below is non-interactive except the two UI-gated steps marked **[HUMAN]** (map privacy
-consent and, on some ROMs, the USB-debugging authorization dialog).
+约定：
 
----
-
-## 0. Facts you need
-
-```
-PACKAGE            dev.locationlab
-LAUNCHER ACTIVITY  dev.locationlab/.MainActivity
-SERVICE            dev.locationlab/.TrackInjectService   (not exported; start via the activity intent)
-MIN SDK            26 (Android 8.0+)
-ABI                arm64-v8a, armeabi-v7a  (x86 emulators cannot load the AMap native lib)
-PROVIDERS SHADOWED gps, network, fused
-```
-
-Built-in adb entry points (all handled by `MainActivity.handleInjectIntent`):
-
-| Intent extra | Meaning |
-|---|---|
-| `--ez run true --es latsStr "lat1,lat2,..." --es lonsStr "lon1,..." --es speed 9.23` | start track injection (speed is **km/h**) |
-| `--ez pin true --es pinLatStr 30.3245 --es pinLonStr 120.151 --ez pin true` | open pin screen + pin the location at that coordinate |
-| `--ez stop true` | stop injection and remove the test providers |
-| `--ez pin true` | open the pin screen (without pinning) |
-
-Note: `am` on Android 12 has **no `--ed`** (double extras). Use `--es` string extras.
+- `APP=dev.locationlab`，入口 `dev.locationlab/.MainActivity`
+- 所有命令可重复执行（幂等）；**失败时不要跳过，按 §8 处理**
+- 需要人工操作的步骤统一标 **[HUMAN]**
+- 结束时必须满足 §7 的还原要求
 
 ---
 
-## 1. Build (skip if you only have an APK)
+## 0. 前置检查（不通过就不要往下走）
 
 ```bash
-# prerequisites: JDK 17/21, Android SDK Platform 35, Build Tools 35.0.0
-printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
-# optional map key; without it the app still injects, only the map tiles fail
-[ -n "$AMAP_API_KEY" ] && printf 'AMAP_API_KEY=%s\n' "$AMAP_API_KEY" >> local.properties
+echo "PW=$(pwd)"
+adb version                                   # 需要 platform-tools（任意较新版本）
+adb devices -l                                # 需要一行以 "device" 结尾
 
-./gradlew :app:assembleDebug          # add --offline if deps are already cached
+SERIAL=$(adb devices | awk 'NR>1 && $2=="device"{print $1; exit}')
+echo "SERIAL=$SERIAL"
+adb -s "$SERIAL" shell getprop ro.product.cpu.abi        # 期望含 arm64 或 armeabi
+adb -s "$SERIAL" shell getprop ro.build.version.sdk      # 期望 >= 26
+adb -s "$SERIAL" shell getprop ro.build.version.release
+adb -s "$SERIAL" shell getprop ro.build.version.ota      # 鸿蒙会显示形如 HBP-AL00 4.2.0.x
+```
+
+判定表：
+
+| 检查 | 通过条件 | 不通过怎么办 |
+|---|---|---|
+| `adb devices` | 状态 `device` | 见 §8「unauthorized / offline」 |
+| `ro.product.cpu.abi` | `arm64-v8a` 或 `armeabi-v7a` | x86 设备/模拟器：地图不可用，只能验注入 |
+| `ro.build.version.sdk` | ≥ 26 | 系统太老，停止部署 |
+| 纯血鸿蒙（`ro.build.version.sdk` 为空 / 无 `init.svc.adbd`） | — | HarmonyOS NEXT 无法安装，停止 |
+
+构建侧（只有在需要自己编译时才检查）：
+
+```bash
+java -version            # 17 或 21
+echo "$ANDROID_HOME"     # 指向含 platforms/android-35 的 SDK
+ls "$ANDROID_HOME/build-tools/35.0.0/aapt2"*
+```
+
+---
+
+## 1. 记录原始状态（用于还原）
+
+```bash
+SNAP=snapshot-$(date +%s).txt
+{
+  echo "appops=$(adb -s "$SERIAL" shell appops get "$APP" android:mock_location 2>&1)"
+  echo "secure_mock=$(adb -s "$SERIAL" shell settings get secure mock_location 2>&1)"
+  echo "mock_apps=$(adb -s "$SERIAL" shell appops query-op android:mock_location allow 2>&1)"
+  echo "installed=$(adb -s "$SERIAL" shell pm list packages "$APP" 2>&1)"
+  echo "version=$(adb -s "$SERIAL" shell dumpsys package "$APP" 2>&1 | grep versionName)"
+  echo "battery_whitelist=$(adb -s "$SERIAL" shell dumpsys deviceidle whitelist 2>&1 | grep "$APP")"
+} | tee "$SNAP"
+```
+
+**必须**保留 `mock_apps`（原有的模拟位置应用列表）与 `secure_mock`，§7 要按它们还原。
+
+---
+
+## 2. 取得 APK
+
+三条路，按可用性选一条：
+
+```bash
+# A. 已有产物
 APK=app/build/outputs/apk/debug/app-debug.apk
+
+# B. 本地构建
+printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
+[ -n "$AMAP_API_KEY" ] && printf 'AMAP_API_KEY=%s\n' "$AMAP_API_KEY" >> local.properties
+./gradlew :app:assembleDebug
+
+# C. 依赖已缓存时离线构建
+./gradlew --offline :app:assembleDebug
 ```
 
-Gate G1 — the APK exists and declares the right package:
+构建门禁 **G1**：
 
 ```bash
-$ANDROID_HOME/build-tools/35.0.0/aapt2 dump badging "$APK" | head -1
-# expect: package: name='dev.locationlab' ... minSdkVersion:'26'
+"$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging "$APK" | head -1
+# 通过条件：包含 package: name='dev.locationlab' 与 minSdkVersion:'26'
 ```
 
 ---
 
-## 2. Install
+## 3. 安装
 
 ```bash
-adb install -r -t "$APK"          # expect: Success
-adb shell dumpsys package dev.locationlab | grep -E 'versionName|lastUpdateTime'
+adb -s "$SERIAL" install -r -t "$APK"
 ```
 
-Gate G2 — package present.
+- 输出 `Success` → 通过
+- 输出 `INSTALL_FAILED_ABORTED: User rejected permissions` → **[HUMAN]** 手机上出现了安装确认框，重跑命令并让用户点「允许」；鸿蒙还需要关闭「纯净模式」（见 [HARMONYOS_SETUP](HARMONYOS_SETUP.md) §3）
+- 输出 `INSTALL_FAILED_UPDATE_INCOMPATIBLE` → 签名不同，先 `adb uninstall "$APP"` 再装（会丢数据）
+- 输出 `INSTALL_FAILED_INSUFFICIENT_STORAGE` → 清理空间
+
+门禁 **G2**：
+
+```bash
+adb -s "$SERIAL" shell dumpsys package "$APP" | grep -E 'versionName|lastUpdateTime'
+```
 
 ---
 
-## 3. Configure mock location (no UI needed)
+## 4. 配置（全自动，不需要点屏幕）
 
 ```bash
-adb shell pm grant dev.locationlab android.permission.ACCESS_FINE_LOCATION
-adb shell pm grant dev.locationlab android.permission.ACCESS_COARSE_LOCATION
-adb shell pm grant dev.locationlab android.permission.POST_NOTIFICATIONS     # API 33+
-adb shell appops set dev.locationlab android:mock_location allow
-adb shell settings put secure mock_location 1
-adb shell cmd deviceidle whitelist +dev.locationlab                          # battery whitelist
-adb shell appops set dev.locationlab RUN_IN_BACKGROUND allow
+adb -s "$SERIAL" shell pm grant "$APP" android.permission.ACCESS_FINE_LOCATION
+adb -s "$SERIAL" shell pm grant "$APP" android.permission.ACCESS_COARSE_LOCATION
+adb -s "$SERIAL" shell pm grant "$APP" android.permission.POST_NOTIFICATIONS      # API 33+ 才有；失败可忽略
+adb -s "$SERIAL" shell appops set "$APP" android:mock_location allow
+adb -s "$SERIAL" shell settings put secure mock_location 1
+adb -s "$SERIAL" shell cmd deviceidle whitelist +"$APP"
+adb -s "$SERIAL" shell appops set "$APP" RUN_IN_BACKGROUND allow
 ```
 
-Gate G3 — AppOps says `allow`:
+门禁 **G3**：
 
 ```bash
-adb shell appops get dev.locationlab android:mock_location
-# expect: android:mock_location: allow
+adb -s "$SERIAL" shell appops get "$APP" android:mock_location   # 期望: allow
 ```
 
-On Huawei/EMUI the same effect is what "开发者选项 → 选择模拟位置信息应用" writes; the appops command
-above is equivalent and survives reboots.
+华为/鸿蒙还需要用户手动做两件事，**[HUMAN]**：
+
+1. 设置 → 电池 → 应用启动管理 → Liberun → 关闭「自动管理」→ 三个开关全开
+2. 最近任务里给 Liberun 加锁
+
+（不做也能跑，但锁屏/后台一段时间后可能被系统回收；我们的看门狗会在 2 分钟内兜底拉起。）
 
 ---
 
-## 4. Deterministic verification (no map, no taps)
+## 5. 验证注入
 
-### 4.1 Pin mode — the cheapest end-to-end check
+### 5.1 定点（最省事，先跑这个）
 
 ```bash
-echo clear > /dev/null
-adb logcat -c
-adb shell am start -n dev.locationlab/.MainActivity \
+adb -s "$SERIAL" shell am start -n "$APP/.MainActivity" \
   --ez pin true --es pinLatStr 30.324500 --es pinLonStr 120.151000
-sleep 5
-adb shell dumpsys location 2>&1 | grep -cE 'provider \[mock\]'
-# expect: 3
-```
-
-Read back what the system now hands to apps:
-
-```bash
-adb shell dumpsys location 2>&1 | sed -n '/^    gps provider/,+4p'
-# expect a line containing:  mock {Bundle[{satellites=9, maxCn0=25, meanCn0=16}]}
-# AND `enabled=true`
-```
-
-Gate G4 — the coordinate is frozen (two samples, 6 s apart, same value):
-
-```bash
-adb shell uiautomator dump /sdcard/u.xml >/dev/null && adb shell cat /sdcard/u.xml \
-  | grep -o '30\.[0-9]*, 120\.[0-9]*' | head -1
 sleep 6
-adb shell uiautomator dump /sdcard/u.xml >/dev/null && adb shell cat /sdcard/u.xml \
-  | grep -o '30\.[0-9]*, 120\.[0-9]*' | head -1
-# both lines identical  →  pin works
-# the on-screen clock (00:00:xx) must increase
+adb -s "$SERIAL" shell dumpsys location | grep -c "provider \[mock\]"     # 期望 3
 ```
 
-### 4.2 Track mode — verify the lap engine
+读回系统发布给 App 的位置（带 `mock` 与卫星字段）：
 
 ```bash
-# 9 points around a 400 m stadium is enough; any closed polyline works
-LATS='22.540000,22.540300,22.540600,22.541000,22.541300,22.541000,22.540600,22.540300,22.540000'
-LONS='114.050000,114.049700,114.049500,114.050000,114.050500,114.051000,114.051200,114.051000,114.050000'
-adb shell am start -n dev.locationlab/.MainActivity \
+adb -s "$SERIAL" shell dumpsys location | sed -n '/^    gps provider/,+4p'
+# 期望包含： mock {Bundle[{satellites=9, maxCn0=25, meanCn0=16}]}  以及 enabled=true
+```
+
+门禁 **G4**（坐标冻结 + 计时递增，且"活着"）：
+
+```bash
+adb -s "$SERIAL" shell uiautomator dump /sdcard/u.xml >/dev/null
+adb -s "$SERIAL" shell cat /sdcard/u.xml | grep -oE '30\.[0-9]+, 120\.[0-9]+' | head -1
+sleep 6
+adb -s "$SERIAL" shell uiautomator dump /sdcard/u.xml >/dev/null
+adb -s "$SERIAL" shell cat /sdcard/u.xml | grep -oE '30\.[0-9]+, 120\.[0-9]+' | head -1
+# 两次读数差应 < 1 米（定点带 ±0.3 m 微动）；界面上的 00:00:xx 必须递增
+```
+
+同时用 `dumpsys` 看 `vel`：定点模式应约 0.4–0.8 m/s（不是 0，也不是 3+）。
+
+### 5.2 跑圈（验证引擎 + 配速 + 朝向）
+
+```bash
+LATS="30.324000,30.324000,30.324200,30.324500,30.324800,30.325000,30.325000,30.324800,30.324500,30.324200,30.324000"
+LONS="120.150800,120.151400,120.151700,120.151700,120.151700,120.151400,120.150800,120.150500,120.150500,120.150500,120.150800"
+adb -s "$SERIAL" shell am start -n "$APP/.MainActivity" \
   --ez run true --es speed 12 --es latsStr "$LATS" --es lonsStr "$LONS"
 sleep 6
-adb logcat -d -s LocationLabInject:* | tail -3
-# expect: start gps:OK network:OK fused:OK lap=<metres> pin=false
-adb shell dumpsys notification --noredact 2>&1 | grep -E 'android.title=|android.text=' | grep -E '米|配速'
-# expect: "… 米 · N 圈" and "配速 5'00"" (12 km/h → 5:00 /km)
+adb -s "$SERIAL" logcat -d -s LocationLabInject:I | tail -3
+# 期望: start gps:OK network:OK fused:OK lap=<米数> pin=false
 ```
 
-Gate G5 — bearing follows motion (three samples ~10 s apart, values change):
+门禁 **G5**：速度/朝向随时间变化
 
 ```bash
-for i in 1 2 3; do adb shell dumpsys location 2>&1 \
-  | grep -A3 '^    gps provider' | grep -o 'vel=[0-9.]* bear=[0-9.]*'; sleep 10; done
+for i in 1 2 3; do
+  adb -s "$SERIAL" shell dumpsys location \
+    | sed -n '/^    gps provider/,+3p' | grep -o 'vel=[0-9.]* bear=[0-9.]*'
+  sleep 10
+done
+# 期望：vel ≈ speed/3.6（12 km/h → ~3.3），bear 三次不完全相同
 ```
 
-### 4.3 Stop and prove cleanup
+通知栏也应出现 `x 米 · N 圈` 与 `配速 m'ss"`：
 
 ```bash
-adb shell am start -n dev.locationlab/.MainActivity --ez stop true
+adb -s "$SERIAL" shell dumpsys notification --noredact | grep -E '米 ·|配速'
+```
+
+### 5.3 停止并确认清理
+
+```bash
+adb -s "$SERIAL" shell am start -n "$APP/.MainActivity" --ez stop true
 sleep 3
-adb shell dumpsys location 2>&1 | grep -cE 'provider \[mock\]'
-# expect: 0
-adb logcat -d -s LocationLabInject:* | tail -1
-# expect: stop gps:已移除 network:已移除 fused:已移除
+adb -s "$SERIAL" shell dumpsys location | grep -c "provider \[mock\]"    # 期望 0
+adb -s "$SERIAL" logcat -d -s LocationLabInject:I | tail -1
+# 期望: stop gps:已移除 network:已移除 fused:已移除
 ```
 
-Gate G6 — no residue, no crash:
+门禁 **G6**：无崩溃
 
 ```bash
-adb logcat -d -b crash | tail -20        # expect empty
+adb -s "$SERIAL" logcat -d -b crash | tail -20     # 期望空
 ```
 
 ---
 
-## 5. Visual verification (optional, needs a human or input injection)
+## 6. 视觉验证（可选，需要敲屏幕）
 
 ```bash
-adb shell am start -n dev.locationlab/.MainActivity          # main screen
-adb shell screencap -p /sdcard/s1.png && adb pull /sdcard/s1.png
+adb -s "$SERIAL" shell am start -n "$APP/.MainActivity"
+adb -s "$SERIAL" exec-out screencap -p > main.png     # 屏幕必须亮着，否则是纯黑
 ```
 
-Map flows need one consent tap the first time: `dumpsys window` shows the dialog, then
+- 屏幕熄灭时 `mCurrentFocus` 为 `null`、截图全黑 → 先 `adb shell input keyevent KEYCODE_WAKEUP`
+- 地图首次使用需要点「同意并加载高德地图」：`uiautomator dump` 找到该文本的 bounds 再 `input tap <cx> <cy>`
+- 计圈页验收：统计卡有公里/时长/配速；地图上有淡色计划轨迹 + **深色粗线实际轨迹** + 会转向的箭头；圆形按钮为「结束」
+
+---
+
+## 7. 还原（必须执行）
 
 ```bash
-adb shell uiautomator dump /sdcard/u.xml && adb shell cat /sdcard/u.xml   # find bounds of 同意并加载高德地图
-adb shell input tap <cx> <cy>
+adb -s "$SERIAL" shell am start -n "$APP/.MainActivity" --ez stop true
+sleep 2
+
+# 还原模拟位置应用：把原本的 mock 应用写回（从 §1 的 snapshot 里取），没有就清空
+adb -s "$SERIAL" shell appops set "$APP" android:mock_location default
+adb -s "$SERIAL" shell settings put secure mock_location "${ORIGINAL_SECURE_MOCK:-0}"
+# 若 snapshot 里 mock_apps 有值，例如 uni.UNID654FA4：
+# adb -s "$SERIAL" shell appops set uni.UNID654FA4 android:mock_location allow
+
+adb -s "$SERIAL" shell appops set "$APP" RUN_IN_BACKGROUND default
+adb -s "$SERIAL" shell cmd deviceidle whitelist -"$APP"
+
+# 需要卸载时（会丢 App 数据）
+# adb -s "$SERIAL" uninstall "$APP"
 ```
 
-Acceptance for the run screen: stats card shows 公里/时长/配速, the map shows a faint planned track
-plus a **thick** travelled trail, the arrow rotates along the curve, and the round button reads 结束.
-
-If the phone screen is off, `mCurrentFocus` is `null` and screenshots are black — wake it first:
+还原校验：
 
 ```bash
-adb shell input keyevent KEYCODE_WAKEUP
+adb -s "$SERIAL" shell dumpsys location | grep -c "provider \[mock\]"    # 必须为 0
+adb -s "$SERIAL" shell appops get "$APP" android:mock_location           # 期望 default 或 no-op
 ```
 
 ---
 
-## 6. Acceptance checklist
+## 8. 错误矩阵
 
-| Gate | Check | Pass criterion |
+| 现象 | 诊断命令 | 处理 |
 |---|---|---|
-| G1 | `aapt2 dump badging` | `package name='dev.locationlab'`, `minSdkVersion:'26'` |
-| G2 | `dumpsys package` | versionName present, `lastUpdateTime` is now |
-| G3 | `appops get … mock_location` | `allow` |
-| G4 | pin mode | 3 mock providers, coordinate frozen, clock increases |
-| G5 | track mode | 3 mock providers, `lap≈` printed, notification shows 米/圈 + 配速, bearing changes |
-| G6 | stop | 0 mock providers, providers removed in log, crash buffer empty |
-
-All six green → installation is complete and injection works on this device.
-
----
-
-## 7. Troubleshooting matrix
-
-| Symptom | Diagnosis command | Fix |
-|---|---|---|
-| `install ... INSTALL_FAILED_ABORTED: User rejected permissions` | — | the ROM asked for confirmation on screen; retry `adb install` and tap allow |
-| `am start` → `Unknown option: --ed` | `adb shell am` | use `--es` string extras (this runbook already does) |
-| 0 mock providers after start | `adb logcat -d -s LocationLabInject:*` | see the printed per-provider error: `SecurityException` → G3 not done; `跑道点不足` → extras empty |
-| `测试源已存在，请检查上次清理状态` in UI | `adb shell dumpsys location \| grep 'provider \['` | a stale test provider survived; reboot, or toggle the mock-location app once |
-| Mock providers disappear after a while | `adb shell dumpsys notification \| grep 停顿` | battery/background not configured → section 3 + launcher "手动管理" + lock task |
-| Map blank / grid only | `adb logcat -d \| grep -i amap` | AMap key missing or bound to a different package/signature; see USER_GUIDE §8 |
-| Screen black in screenshots | `adb shell dumpsys window \| grep mCurrentFocus` → `null` | `input keyevent KEYCODE_WAKEUP`, unlock |
-| App killed by system | `adb shell pidof dev.locationlab` empty | restart with the same intent; the service resumes the saved track (mileage restarts at 0) |
+| `adb: device unauthorized` | `adb devices` | **[HUMAN]** 解锁手机点「允许 USB 调试」；仍不行：`adb kill-server && adb start-server`，重新插拔，或撤销 USB 调试授权后重连 |
+| `adb: no devices/emulators found` | `adb devices -l` | 换线/换口；确认 `USB 调试` 已开（鸿蒙还需关闭纯净模式不影响 adb） |
+| `am start` → `Unknown option: --ed` | `adb shell am` | Android 12 的 `am` 不支持 `--ed`，本手册统一用 `--es` 字符串 |
+| 注入后 `mock provider = 0` | `adb logcat -d -s LocationLabInject:I` | 日志会写每个 provider 的结果：`SecurityException` → 回 §4；`跑道点不足` → extras 没带上 |
+| UI 提示「测试源已存在」 | `adb shell dumpsys location \| grep 'provider \['` | 系统里残留旧测试源：重启手机，或把「模拟位置信息应用」切到别的 App 再切回来 |
+| 注入几分钟后失效 | `adb shell dumpsys notification --noredact \| grep 停顿` | 系统冻结/回收：做 §4 的保活三件套；看门狗 2 分钟内会自动拉起（里程从上次继续） |
+| 定点模式定位像"没生效" | `dumpsys location` 看 `vel` 是否 ≈0.5 | 新版已给微动；若仍被接收端丢弃，说明对方用 HMS 自有通道（不受 test provider 影响） |
+| 地图白屏/网格/水印 | `adb logcat -d \| grep -i amap` | Key 未配 / 平台选错 / SHA-1 不匹配，见 [AMAP_KEY](AMAP_KEY.md) §6 |
+| `aapt2: command not found` | `ls $ANDROID_HOME/build-tools` | 装 Build Tools 35.0.0，或改用当前已装版本的 aapt2 |
+| 构建报 `SDK location not found` | `cat local.properties` | 写入 `sdk.dir=...`（Windows 路径需转义，如 `C\:\\Users\\me\\Android\\Sdk`） |
 
 ---
 
-## 8. Cleanup / rollback
+## 9. 一键脚本
+
+### bash（Linux / macOS / Git Bash）
 
 ```bash
-adb shell am start -n dev.locationlab/.MainActivity --ez stop true
-adb shell appops set dev.locationlab android:mock_location default
-adb shell settings put secure mock_location 0
-adb shell appops set dev.locationlab RUN_IN_BACKGROUND default
-adb shell cmd deviceidle whitelist -dev.locationlab
-adb uninstall dev.locationlab
+#!/usr/bin/env bash
+set -uo pipefail
+APP=dev.locationlab
+S=$(adb devices | awk 'NR>1 && $2=="device"{print $1; exit}')
+[ -z "${S:-}" ] && { echo "NO_DEVICE"; exit 2; }
+A() { adb -s "$S" shell "$@"; }
+
+pass=0; fail=0
+chk() { if eval "$2" >/dev/null 2>&1; then echo "PASS $1"; pass=$((pass+1)); else echo "FAIL $1"; fail=$((fail+1)); fi; }
+
+chk G1_arch "A getprop ro.product.cpu.abi | grep -qE 'arm'"
+chk G2_installed "A dumpsys package $APP | grep -q versionName"
+A appops set "$APP" android:mock_location allow
+A settings put secure mock_location 1
+chk G3_appops "A appops get $APP android:mock_location | grep -q allow"
+
+A am start -n "$APP/.MainActivity" --ez pin true --es pinLatStr 30.3245 --es pinLonStr 120.151
+sleep 6
+chk G4_pin "test \"\$(A dumpsys location | grep -c 'provider \[mock\]')\" -eq 3"
+
+A am start -n "$APP/.MainActivity" --ez stop true
+sleep 3
+chk G5_clean "test \"\$(A dumpsys location | grep -c 'provider \[mock\]')\" -eq 0"
+chk G6_nocrash "test -z \"\$(adb -s $S logcat -d -b crash | tail -5)\""
+
+echo "RESULT pass=$pass fail=$fail"
+[ "$fail" -eq 0 ] || exit 1
 ```
 
-Verify the device is back to real GPS:
+### PowerShell（Windows）
 
-```bash
-adb shell dumpsys location 2>&1 | grep -cE 'provider \[mock\]'    # 0
+```powershell
+$APP='dev.locationlab'
+$S = (adb devices | Select-String '\sdevice$' | ForEach-Object { ($_ -split '\s+')[0] } | Select-Object -First 1)
+if (-not $S) { 'NO_DEVICE'; exit 2 }
+function A { param([string]$cmd) adb -s $S shell $cmd }
+$fail = 0
+function Chk { param($name,$ok) if ($ok) { "PASS $name" } else { "FAIL $name"; $script:fail++ } }
+
+Chk 'G1_arch'      ((A 'getprop ro.product.cpu.abi') -match 'arm')
+Chk 'G2_installed' ((A "dumpsys package $APP") -match 'versionName')
+A "appops set $APP android:mock_location allow" | Out-Null
+A 'settings put secure mock_location 1' | Out-Null
+Chk 'G3_appops'    ((A "appops get $APP android:mock_location") -match 'allow')
+A "am start -n $APP/.MainActivity --ez pin true --es pinLatStr 30.3245 --es pinLonStr 120.151" | Out-Null
+Start-Sleep 6
+Chk 'G4_pin'       (((A 'dumpsys location') | Select-String 'provider \[mock\]').Count -eq 3)
+A "am start -n $APP/.MainActivity --ez stop true" | Out-Null
+Start-Sleep 3
+Chk 'G5_clean'     (((A 'dumpsys location') | Select-String 'provider \[mock\]').Count -eq 0)
+Chk 'G6_nocrash'   (-not (adb -s $S logcat -d -b crash | Select-Object -Last 5))
+"RESULT fail=$fail"
 ```
 
 ---
 
-## 9. Notes for the agent
+## 10. 机器可读结论（建议输出）
 
-- **Do not** start injection and leave it running: always finish with `--ez stop true` and check G6.
-- The service, appops and preferences are global device state. If you are not on a throw-away test
-  device, record the original state before section 3:
-  ```bash
-  adb shell appops get dev.locationlab android:mock_location
-  adb shell settings get secure mock_location
-  adb shell appops query-op android:mock_location allow
-  ```
-- `local.properties` holds the AMap key and must never be committed.
-- Track injection publishes at 500 ms; expect `vel` ≈ `speed/3.6` and `bear` to change when the path
-  bends. A frozen `bear` is normal in pin mode (0°).
-- Long `--es latsStr` values are fine, but very long shell commands can be truncated by some ADB
-  front-ends: keep the polyline under ~40 points for automated tests, or drive the UI instead.
+```json
+{
+  "serial": "2SX0224417000024",
+  "device": { "model": "HBP-AL00", "sdk": 31, "abi": "arm64-v8a", "os": "HarmonyOS 4.2.0" },
+  "apk": { "installed": true, "versionName": "0.1.0" },
+  "config": { "mock_appops": "allow", "secure_mock": "1", "battery_whitelist": true },
+  "gates": { "G1": "pass", "G2": "pass", "G3": "pass", "G4": "pass", "G5": "pass", "G6": "pass" },
+  "artifacts": { "screenshots": ["main.png"], "snapshot": "snapshot-1733.txt" },
+  "restored": true
+}
+```
+
+---
+
+## 11. Agent 守则
+
+1. **永远以 `--ez stop true` 结束**，并校验 `mock provider = 0`
+2. 改任何全局状态前先做 §1 快照，结束按 §7 还原
+3. 不要在用户的主力机上长时间保持注入；验证完就停
+4. 不要提交 `local.properties`（含高德 Key）、签名文件与本地产物
+5. 需要人工操作时明确输出 `[HUMAN]` 提示，不要静默失败
+6. 长 `latsStr` 可能被某些 ADB 前端截断：自动测试用 ≤40 个点，或改走界面

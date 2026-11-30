@@ -308,10 +308,17 @@ internal class TrackInjectService : Service() {
                 val latitude: Double
                 val longitude: Double
                 if (pin != null) {
-                    // 定点模式：坐标不动，bearing 归零
-                    latitude = pin.latitude
-                    longitude = pin.longitude
-                    bearingDeg = 0f
+                    // 定点模式：坐标"基本不动"，但要保持活着。
+                    // 之前直接把坐标钉死、speed≈0，很多定位 SDK 会把这种"冻住"的样本判为无效，
+                    // 退回自己缓存的真实位置；这里加 ±0.4 m 的低频游走 + 非零速度，模拟站着时的 GPS 漂移。
+                    val t = elapsedSeconds
+                    val jitterEastM = 0.34 * sin(t / 17.0 + phaseA) + 0.12 * sin(t / 5.3 + phaseC)
+                    val jitterNorthM = 0.34 * sin(t / 23.0 + phaseB) + 0.12 * sin(t / 7.1 + phaseD)
+                    val pinCos = cos(Math.toRadians(pin.latitude)).coerceAtLeast(0.1)
+                    latitude = pin.latitude + jitterNorthM / METERS_PER_DEG
+                    longitude = pin.longitude + jitterEastM / (METERS_PER_DEG * pinCos)
+                    bearingDeg = bearingDeg + ((Random.nextDouble() - 0.5) * 12.0).toFloat()
+                    bearingDeg = ((bearingDeg % 360f) + 360f) % 360f
                     hasLast = false
                 } else if (currentTrack != null) {
                     val base = currentTrack.pointAt(distanceMeters, clockwise)
@@ -383,13 +390,18 @@ internal class TrackInjectService : Service() {
                 TrackInjectState.latitude = latitude
                 TrackInjectState.longitude = longitude
                 TrackInjectState.bearing = bearingDeg
-                TrackInjectState.speedKmh = pace * 3.6
+                val effectiveSpeedMps = if (pin != null) {
+                    (0.45 + 0.35 * (0.5 + 0.5 * sin(elapsedSeconds / 9.0 + phaseA))).toFloat()
+                } else {
+                    pace.toFloat()
+                }
+                TrackInjectState.speedKmh = (if (pin != null) effectiveSpeedMps * 3.6 else pace * 3.6)
                 TrackInjectState.paceSecondsPerKm = 1000.0 / pace.coerceAtLeast(0.1)
 
                 var errors = 0
                 for (name in added) {
                     try {
-                        manager.setTestProviderLocation(name, build(name, latitude, longitude, pace.toFloat()))
+                        manager.setTestProviderLocation(name, build(name, latitude, longitude, effectiveSpeedMps))
                     } catch (error: RuntimeException) {
                         errors++
                         Log.w(TAG, "publish failed: $name", error)
